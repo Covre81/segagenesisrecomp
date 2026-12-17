@@ -290,6 +290,15 @@ typedef struct MachineRbTail {
     uint32_t snd_line;
     uint32_t pending_stall;   /* VDP DMA stall owed to the 68K */
     uint32_t unlimited_sprites; /* game-set sprite-limit bypass (status flags) */
+    uint32_t fill_active;      /* VRAM fill busy (gvdp_fill_state_t) */
+    uint32_t fill_remaining;   /* VRAM fill bytes still to drain */
+    /* 68K->VDP write FIFO (4 entradas, tempos em 1/16 de ciclo). SEMPRE no
+     * FIM: offsetof(MachineRbTail, fill_active) = 20 e assumido por
+     * tests/runtime/indexed_machine_test.c. sizeof = 56 (sem padding). */
+    uint32_t fifo_done[4];
+    uint32_t fifo_oldest;
+    uint32_t fifo_last;
+    uint32_t fifo_valid;
 } MachineRbTail;
 
 static void machine_scrub_pointers(GenesisMachine *m)
@@ -320,6 +329,20 @@ size_t machine_rb_save(void *dst, size_t cap)
     t.snd_line = (uint32_t)g_snd_line;
     t.pending_stall = gvdp_rb_pending_stall();
     t.unlimited_sprites = (uint32_t)gvdp_unlimited_sprites();
+    {
+        gvdp_fill_state_t fs;
+        gvdp_rb_fill_get(&fs);
+        t.fill_active    = fs.active;
+        t.fill_remaining = fs.remaining;
+    }
+    {
+        gvdp_fifo_state_t fq;
+        gvdp_rb_fifo_get(&fq);
+        memcpy(t.fifo_done, fq.done, sizeof t.fifo_done);
+        t.fifo_oldest = fq.oldest;
+        t.fifo_last   = fq.last;
+        t.fifo_valid  = fq.valid;
+    }
     memcpy(o, &t, sizeof t);
     o += sizeof t;
 #ifdef GENESIS_Z80_RECOMP
@@ -353,6 +376,20 @@ int machine_rb_load(const void *src, size_t len)
     g_snd_line = t.snd_line;
     gvdp_rb_set_pending_stall(t.pending_stall);
     gvdp_set_unlimited_sprites((int)t.unlimited_sprites);
+    {
+        gvdp_fill_state_t fs;
+        fs.active    = t.fill_active;
+        fs.remaining = t.fill_remaining;
+        gvdp_rb_fill_set(&fs);
+    }
+    {
+        gvdp_fifo_state_t fq;
+        memcpy(fq.done, t.fifo_done, sizeof fq.done);
+        fq.oldest = t.fifo_oldest;
+        fq.last   = t.fifo_last;
+        fq.valid  = t.fifo_valid;
+        gvdp_rb_fifo_set(&fq);
+    }
 #ifdef GENESIS_Z80_RECOMP
     memcpy(&g_z80, i, sizeof g_z80);
     z80_recomp_mirror_to_interpreter(&g_machine.z80);

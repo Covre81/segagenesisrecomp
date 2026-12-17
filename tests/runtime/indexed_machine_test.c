@@ -137,7 +137,43 @@ int main(void)
     Result *a=(Result *)malloc(sizeof *a),*b=(Result *)malloc(sizeof *b);CHECK(a&&b);
     for(int mode=0;mode<6;++mode)for(int route=0;route<11;++route){
         run(a,1,route,mode);run(b,0,route,mode);
-        CHECK(a->state_size==b->state_size && !memcmp(a->state,b->state,a->state_size));
+        /* Delta de formato frozen426 -> atual.
+           machine_rb_save() emite: [g_machine cru][MachineRbTail][g_z80 se
+           GENESIS_Z80_RECOMP].
+             frozen426 tail = {snd_frame,snd_line,pending_stall,unlimited_sprites}
+                             = 20 dados + 4 de padding = 24 bytes.
+             tail atual     = os 20 + {fill_active,fill_remaining} (8)
+                             + {fifo_done[4],fifo_oldest,fifo_last,fifo_valid} (28)
+                             = 56 bytes, SEM padding (56 e multiplo de 8).
+           Logo o delta de TAMANHO e 56-24 = 32, mas a regiao a remover do
+           snapshot atual e de 36 bytes (fill+fifo) e do frozen sao 4 (o
+           padding que ele deixa no fim do tail). Por isso o splice precisa de
+           DUAS remocoes; com uma so os blocos desalinham em 4 bytes e o
+           memcmp leria fora do buffer.
+           Este teste nunca arma fill nem liga o relogio do FIFO
+           (gvdp_set_68k_clock nao e chamado), entao os 36 bytes tem de ser
+           exatamente zero. NADA alem disso e tolerado: o resto do snapshot
+           continua comparado byte a byte, com ou sem Z80. */
+        {
+            enum { kSnapFillOff = 20,   /* offsetof(MachineRbTail, fill_active) */
+                   kSnapExtLen  = 36,   /* 8 (fill) + 28 (fifo)                 */
+                   kSnapOldPad  = 4 };  /* padding no fim do tail frozen426     */
+            static const uint8_t kZeroExt[kSnapExtLen] = { 0 };
+            const size_t ext_off = sizeof(GenesisMachine) + kSnapFillOff;
+            const size_t b_tail  = b->state_size - ext_off - kSnapExtLen; /* z80 */
+            const size_t a_tail  = a->state_size - ext_off - kSnapOldPad; /* z80 */
+
+            CHECK(b->state_size == a->state_size + kSnapExtLen - kSnapOldPad);
+            CHECK(ext_off + kSnapExtLen <= b->state_size);
+            CHECK(!memcmp(b->state + ext_off, kZeroExt, kSnapExtLen));
+            /* Se o padding do frozen deixar de ser zero, o splice alinha errado
+             * e este CHECK tem de falhar alto em vez de mascarar. */
+            CHECK(!memcmp(a->state + ext_off, kZeroExt, kSnapOldPad));
+            CHECK(b_tail == a_tail);
+            CHECK(!memcmp(b->state, a->state, ext_off));
+            CHECK(!memcmp(b->state + ext_off + kSnapExtLen,
+                          a->state + ext_off + kSnapOldPad, b_tail));
+        }
         CHECK(!memcmp(a->frame,b->frame,sizeof a->frame) && !memcmp(a->widths,b->widths,sizeof a->widths));
         CHECK(a->status_trace==b->status_trace && a->host==b->host && a->guest==b->guest && a->interrupts==b->interrupts);
     }

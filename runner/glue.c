@@ -654,6 +654,11 @@ static int create_game_fiber(uint32_t resume_pc)
 
 /* Scanline interleave state */
 #include "main_cpu_clock.h"
+#include "cycle_carry.h"
+#include "rom_mirror.h"
+#include "cycle_refresh.h"
+static uint32_t s_refresh_counter;
+int ga_display_on(void); /* DRAM refresh gate, see cycle_refresh.h */
 static MainCpuClock s_main_cpu_clock;
 static uint32_t s_main_cpu_stalls;
 static int s_irq_in_progress = 0; /* also excludes interleaved IRQs from acceleration */
@@ -697,8 +702,13 @@ static int     s_game_yielded_break = 0;
 /* Called from DoCycles (inside Iterate). Runs game code for a chunk. */
 static cc_u32f s_chunk_cycles = 0;  /* budget for current chunk */
 
+/* 68K clock for the VDP write-FIFO model (genesis_vdp.c). */
+static uint32_t glue_68k_cycle_now(void) { return g_audio_cycle_counter; }
+
 void glue_run_game_chunk(uint32_t cycles)
 {
+    { static int s_vdp_clock_set;
+      if (!s_vdp_clock_set) { gvdp_set_68k_clock(glue_68k_cycle_now); s_vdp_clock_set = 1; } }
     /* Existing adapters qualify their first CPU yield while held. An adapter
      * with a completed-raster contract must instead keep doing native work. */
     if (s_state_parked && !g_game_spec.state_boundary_at_frame_end) return;
@@ -738,7 +748,25 @@ void glue_run_game_chunk(uint32_t cycles)
     if (divisor != s_main_cpu_divisor) s_main_cpu_clock.remainder = 0;
     s_main_cpu_divisor = divisor;
     s_main_cpu_stalls = 0;
-    s_cycle_budget = (int32_t)cycles;
+    /* Carry the previous line's budget remainder into this line
+     * (glue_carry_budget_site, cycle_carry.h). check_cycle_budget yields at
+     * s_cycle_budget <= 0; the overshoot (negative remainder) used to be
+     * discarded here, so every line was re-charged a full line budget and
+     * the frame ran long by the sum of the discarded overshoots (measured:
+     * 1834 cyc/frame on Golden Axe). A negative remainder (debt, including
+     * DMA/FIFO stalls) is always carried, saturated only against int32
+     * overflow (GLUE_CARRY_SAT): a line MAY start with a non-positive budget
+     * and yield before any guest progress; the frame absorbs it. A positive
+     * remainder is carried (capped at one line) only when the previous chunk
+     * ended on a yield that did NOT finish the line (IRQPOLL/SPIN/Z80POLL):
+     * that CPU time is still owed to the guest. */
+    {
+        int carry_positive = (s_yield_site == GLUE_YIELD_IRQPOLL) ||
+                             (s_yield_site == GLUE_YIELD_SPIN)    ||
+                             (s_yield_site == GLUE_YIELD_Z80POLL);
+        s_cycle_budget = glue_carry_budget_site(s_cycle_budget, cycles,
+                                                carry_positive);
+    }
     s_budget_cyc_seen = g_audio_cycle_counter;  /* drain from here (see check_cycle_budget) */
     s_interleave_active = 1;
     instruction_watchdog_reset();
@@ -777,6 +805,22 @@ static void check_cycle_budget(void)
              * enlarging the budget would send audio events into future frames. */
             g_audio_cycle_counter -= elapsed - scaled;
             now = g_audio_cycle_counter;
+        }
+        /* Refresh de DRAM (BlastEm): 2 ciclos a cada 128 executados, cobrados
+         * do budget da linha; stalls de DMA/FIFO ficam fora e zeram o contador.
+         * PROVISORIO (GA-7 known limitation): o gate de display e a taxa sao
+         * um ajuste temporario; a regra exata do BlastEm (escrita na porta do
+         * VDP avanca o contador sem cobrar, gen_update_refresh_no_wait) ainda
+         * precisa ser confirmada. Desvio medido: +64 linhas na carga 1172. */
+        {
+            uint32_t rf = 0;
+            if (now > s_budget_cyc_seen && now - s_budget_cyc_seen < 2000000u) {
+                uint32_t d = now - s_budget_cyc_seen;
+                uint32_t ex = d > s_main_cpu_stalls ? d - s_main_cpu_stalls : 0u;
+                rf = glue_refresh_charge_gated(&s_refresh_counter, ex, ga_display_on());
+            }
+            if (s_main_cpu_stalls) glue_refresh_reset(&s_refresh_counter);
+            s_cycle_budget -= (int32_t)rf;
         }
         s_main_cpu_stalls = 0;
         if (now > s_budget_cyc_seen)
@@ -929,6 +973,22 @@ static void own_deliver_vint(GVDP *vdp)
     s_irq_cycle_debt += g_audio_cycle_counter - cyc_before;
     if (s_irq_cycle_debt)
         s_irq_cycle_debt_level = 6;
+    /* GA_RTE_DUMP (oracle, env-gated, off by default): append the 16 KB of
+     * work RAM $FFC000-$FFFFFF once per V-int handler return, for byte-exact
+     * comparison against BlastEm (tools: oracle.py compare). */
+    {
+        static FILE *s_rte_dump = NULL;
+        static int   s_rte_dump_init = 0;
+        if (!s_rte_dump_init) {
+            const char *p = getenv("GA_RTE_DUMP");
+            if (p && *p) s_rte_dump = fopen(p, "wb");
+            s_rte_dump_init = 1;
+        }
+        if (s_rte_dump) {
+            fwrite(&g_ram[0xC000], 1, 0x4000, s_rte_dump);
+            fflush(s_rte_dump);
+        }
+    }
 #ifdef GEN_DEV_TRACE
     /* [IRQ-DEBT] a V-int handler owing more than one full frame of raster
      * debt freezes the main loop for multiple wall frames (and with it the
@@ -1423,6 +1483,7 @@ void glue_init(const cc_u8l *rom_bytes, cc_u32l rom_byte_len)
     if (rom_bytes && rom_byte_len) {
         cc_u32l copy_len = rom_byte_len < sizeof(g_rom) ? rom_byte_len : sizeof(g_rom);
         memcpy(g_rom, rom_bytes, copy_len);
+        glue_rom_mirror(g_rom, (uint32_t)sizeof(g_rom), (uint32_t)copy_len);  /* GA-7 rom mirror; guarded by tests/runtime/genesis_bus_ga7_integration_test.c */
     }
 
 
@@ -2569,6 +2630,11 @@ typedef struct GlueRbSched {
      * entry depths that index it. */
     int32_t  pea_redirect_depth;
     uint32_t pea_redirect_stack[PEA_REDIRECT_MAX];
+    /* Acumulador do refresh de DRAM (glue_refresh_charge_gated, 2/128).
+     * Transiente entre linhas: um rollback que cai no meio de uma linha tem
+     * de retomar a mesma fase, senao a primeira linha pos-restore e cobrada
+     * 0 ou 2 ciclos a mais (e o erro se propaga por todo o quadro). */
+    uint32_t refresh_counter;
 } GlueRbSched;
 
 size_t glue_rb_sched_save(void *dst, size_t cap)
@@ -2621,6 +2687,7 @@ size_t glue_rb_sched_save(void *dst, size_t cap)
     s.z80poll_streak       = s_z80poll_streak;
     s.in_floor             = s_in_floor;
     s.watchdog_counter     = s_watchdog_counter;
+    s.refresh_counter      = s_refresh_counter;
     s.split_sp_popped      = g_split_sp_popped;
     s.native_pc_scope=s_native_pc_scope;
     s.native_instruction_open=s_native_instruction_open;
@@ -2683,6 +2750,7 @@ int glue_rb_sched_load(const void *src, size_t len)
     s_z80poll_streak            = s.z80poll_streak;
     s_in_floor                  = s.in_floor;
     s_watchdog_counter          = s.watchdog_counter;
+    s_refresh_counter           = s.refresh_counter;
     g_split_sp_popped           = s.split_sp_popped;
     s_native_pc_scope=s.native_pc_scope;
     s_native_instruction_open=s.native_instruction_open;
@@ -2752,4 +2820,9 @@ uint64_t glue_rb_exec_digest(uint64_t h)
 int glue_rb_fiber_stack_range(uintptr_t *lo, uintptr_t *top)
 {
     return s_game_fiber ? fiber_stack_range(s_game_fiber, lo, top) : -1;
+}
+
+int ga_display_on(void)
+{
+    return (g_machine.vdp.reg[1] & 0x40) != 0;
 }

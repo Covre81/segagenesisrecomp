@@ -8,6 +8,7 @@
  */
 #include "genesis_bus.h"
 #include "genesis_expansion.h"
+#include "genesis_version.h"
 #include "../audio/event_queue.h"
 #include <string.h>
 
@@ -134,7 +135,7 @@ void gbus_init(GenesisBus *b, GVDP *vdp)
 {
     memset(b, 0, sizeof(*b));
     b->vdp = vdp;
-    b->version = 0x80;          /* overseas (non-Japan) NTSC, no FDD          */
+    b->version = (uint8_t)gbus_default_version(0); /* GA-7: overseas NTSC, sem Mega-CD = 0xA0 */
     b->z80_reset_off = 0;       /* Z80 starts held in reset                   */
     b->z80_busreq = 0;
 }

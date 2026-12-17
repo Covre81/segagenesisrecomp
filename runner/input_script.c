@@ -60,7 +60,7 @@ typedef struct {
 
 /* ---- State ---- */
 
-#define MAX_OPS 4096
+#define MAX_OPS 65536
 #define SCRIPT_PLAYERS 6
 static ScriptOp s_ops[MAX_OPS];
 static int      s_op_count = 0;

@@ -109,11 +109,95 @@ enum {
  * this lives outside the GVDP struct). */
 static uint32_t s_pending_68k_stall = 0;
 
+/* ---- VRAM fill: ocupacao no tempo ------------------------------------- */
+/*
+ * Opcao (a): a VRAM e gravada inteira na escrita que dispara o fill
+ * (dma_run_vram_fill_data). Este bloco modela apenas QUANTO TEMPO o VDP
+ * fica ocupado, isto e, o bit 0x0002 do status.
+ *
+ * Taxas (bytes por linha):
+ *   blank (fora da area ativa ou display off) : 205 (H40) / 166 (H32)
+ *   exibicao ativa                            :  18 (H40) /  16 (H32)
+ *
+ * Largura: MODE4_H40(v) = (reg[0x0C] & 0x01). Reg 11 nao tem ver com isso.
+ * Blank/ativo: MESMO criterio do DMA 68K->VDP existente:
+ *   blank = (v->in_vblank || !MODE2_DISPLAY_ON(v)),  MODE2_DISPLAY_ON = reg1 & 0x40.
+ * Isso decide SO a taxa; nao decide se o fill acontece.
+ */
+
+static struct {
+    const GVDP *owner;      /* instancia dona do estado atual            */
+    int         owner_set;
+    int         active;
+    uint32_t    remaining;
+} s_fill;
+
+/* Taxa em bytes por linha, reavaliada a cada gvdp_begin_scanline(). */
+static unsigned fill_bytes_per_line(const GVDP *v)
+{
+    int h40   = MODE4_H40(v);
+    int blank = (v->in_vblank || !MODE2_DISPLAY_ON(v));
+
+    if (blank) return h40 ? 205u : 166u;
+    return     h40 ?  18u :  16u;
+}
+
+/* Chamada por dma_run_vram_fill_data(), DEPOIS das gravacoes. */
+static void fill_arm(const GVDP *v, uint32_t bytes)
+{
+    s_fill.owner     = v;
+    s_fill.owner_set = 1;
+    s_fill.active    = 1;
+    s_fill.remaining = bytes;
+}
+
+/* Chamada no fim de gvdp_begin_scanline(), com v->scanline e
+ * v->in_vblank ja coerentes com a linha que comecou. */
+static void fill_tick(GVDP *v)
+{
+    unsigned rate;
+
+    if (!s_fill.active || !s_fill.owner_set || s_fill.owner != v) return;
+
+    rate = fill_bytes_per_line(v);
+    if (rate >= s_fill.remaining) s_fill.remaining = 0;
+    else                          s_fill.remaining -= rate;
+
+    if (s_fill.remaining == 0) s_fill.active = 0;
+}
+
+/* API publica. */
+int gvdp_fill_busy(const GVDP *v)
+{
+    if (!s_fill.active || !s_fill.owner_set) return 0;
+    return s_fill.owner == v;
+}
+
+void gvdp_rb_fill_get(gvdp_fill_state_t *out)
+{
+    out->active    = (uint32_t)s_fill.active;
+    out->remaining = s_fill.remaining;
+}
+
+void gvdp_rb_fill_set(const gvdp_fill_state_t *in)
+{
+    s_fill.active    = (int)in->active;
+    s_fill.remaining = in->remaining;
+    /* owner/owner_set NAO sao tocados: o rollback restaura a mesma maquina,
+     * logo o dono continua sendo o mesmo GVDP. */
+}
+
+
 /* ---- Lifecycle ------------------------------------------------------------ */
 void gvdp_init(GVDP *v)
 {
     memset(v, 0, sizeof(*v));
     gvdp_reset(v);
+    /* Isola o estado de fill entre instancias. */
+    s_fill.owner     = v;
+    s_fill.owner_set = 1;
+    s_fill.active    = 0;
+    s_fill.remaining = 0;
 }
 
 void gvdp_reset(GVDP *v)
@@ -234,7 +318,7 @@ static void dma_store(GVDP *v, uint16_t value)
 
 static void dma_run_68k_to_vdp(GVDP *v)
 {
-    uint32_t len = dma_length(v);
+    uint32_t len_words = dma_length(v);
     uint32_t src = dma_source_68k(v);
     if (!v->bus_read) return;
     /* Hardware freezes the 68K for the whole 68K->VDP transfer. Bandwidth is
@@ -248,7 +332,13 @@ static void dma_run_68k_to_vdp(GVDP *v)
         int blanked = v->in_vblank || !MODE2_DISPLAY_ON(v);
         uint32_t slots = blanked ? (MODE4_H40(v) ? 205u : 166u)
                                  : (MODE4_H40(v) ? 18u  : 16u);
-        uint32_t charge = (uint32_t)(((uint64_t)len * 488u) / slots);
+        /* O registro de DMA 68K->VDP conta WORDS. Um word para VRAM ocupa dois
+         * slots de raster (leitura do 68K + escrita na VRAM, ambas gateadas
+         * pelo raster); CRAM/VSRAM ocupam um. O x2 vale so para destino VRAM
+         * (code & 0x0F == CODE_VRAM_WRITE); os demais mantem 1x. */
+        uint32_t units = ((v->code & 0x0F) == CODE_VRAM_WRITE)
+                       ? len_words * 2u : len_words;
+        uint32_t charge = (uint32_t)(((uint64_t)units * 488u) / slots);
         s_pending_68k_stall += charge;
 #ifdef GEN_DEV_TRACE
         /* [DMA-STALL] any single 68K->VDP transfer charging more than ~half a
@@ -258,13 +348,13 @@ static void dma_run_68k_to_vdp(GVDP *v)
             extern unsigned long g_snd_frame;
             fprintf(stderr, "[DMA-STALL] wf=%lu len=%u words src=%06X dst=%04X "
                             "code=%X blanked=%d charge=%u (pending=%u)\n",
-                    g_snd_frame, (unsigned)len, (unsigned)dma_source_68k(v),
+                    g_snd_frame, (unsigned)len_words, (unsigned)dma_source_68k(v),
                     (unsigned)v->address, (unsigned)(v->code & 0x0F),
                     blanked, (unsigned)charge, (unsigned)s_pending_68k_stall);
         }
 #endif
     }
-    while (len--) {
+    while (len_words--) {
         uint16_t word = v->bus_read(v->bus_read_user, src);
         dma_store(v, word);
         /* Source increments within its 128KB bank (low 17 bits wrap). */
@@ -276,6 +366,77 @@ static void dma_run_68k_to_vdp(GVDP *v)
  * 68K access that pays it, so a snapshot carries it. */
 uint32_t gvdp_rb_pending_stall(void) { return s_pending_68k_stall; }
 void gvdp_rb_set_pending_stall(uint32_t v) { s_pending_68k_stall = v; }
+
+/* ---- 68K write FIFO timing -------------------------------------------------
+ * Hardware: the VDP buffers 68K data-port writes in a 4-entry FIFO and drains
+ * it only in external access slots: ~16 per line in H32 / ~18 in H40 during
+ * active display, plenty (~166/~205) with the display blanked or in vblank.
+ * A VRAM word is written a byte per slot (2 slots); CRAM/VSRAM take 1. When
+ * the FIFO is full the 68K waits for the oldest entry to drain. A tight
+ * move.w (a0)+,(a1) loop in active H32 therefore runs at 488/8 = 61 cycles
+ * per word, not the 22 the instructions alone cost (measured in BlastEm on
+ * Golden Axe loc_4AA). The data itself is still written immediately; only
+ * the 68K wait is modelled, charged through s_pending_68k_stall like DMA.
+ * State is transient (outside GVDP, like s_pending_68k_stall): the FIFO spans
+ * at most 4 entries (< 250 cycles), and it is reset at vblank entry and
+ * whenever the clock goes backwards (per-frame counter reset). Times are kept
+ * in 1/16 cycle so the 488/slots rate does not drift. */
+static uint32_t (*s_68k_now)(void);
+static uint32_t s_fifo_done[4];       /* completion time of the last 4 entries */
+static unsigned s_fifo_oldest;        /* ring index of the oldest entry          */
+static uint32_t s_fifo_last;          /* last write time (1/16 cycle)            */
+static int      s_fifo_valid;
+
+void gvdp_set_68k_clock(uint32_t (*now)(void)) { s_68k_now = now; s_fifo_valid = 0; }
+
+/* Rollback: o anel atravessa o snapshot. Sem isto um rollback no meio de um
+ * burst recomeca com o FIFO "vazio" (valid=0 => a proxima escrita reinicializa
+ * done[] em now), o que adia stalls ja devidos por ate ~4 entradas (~244
+ * ciclos em H32 ativo). */
+void gvdp_rb_fifo_get(gvdp_fifo_state_t *out)
+{
+    int i;
+    for (i = 0; i < 4; i++) out->done[i] = s_fifo_done[i];
+    out->oldest = (uint32_t)s_fifo_oldest;
+    out->last   = s_fifo_last;
+    out->valid  = (uint32_t)s_fifo_valid;
+}
+
+void gvdp_rb_fifo_set(const gvdp_fifo_state_t *in)
+{
+    int i;
+    for (i = 0; i < 4; i++) s_fifo_done[i] = in->done[i];
+    s_fifo_oldest = (unsigned)(in->oldest & 3u);  /* mascara: snapshot corrompido */
+    s_fifo_last   = in->last;
+    s_fifo_valid  = (int)in->valid;
+}
+
+static void fifo_reset(void) { s_fifo_valid = 0; }
+
+static void fifo_write_timing(GVDP *v, unsigned slot_cost)
+{
+    if (!s_68k_now) return;
+    uint32_t now = (s_68k_now() + s_pending_68k_stall) << 4;
+    if (!s_fifo_valid || now < s_fifo_last) {
+        for (int i = 0; i < 4; i++) s_fifo_done[i] = now;
+        s_fifo_oldest = 0; s_fifo_valid = 1;
+    }
+    int blanked = v->in_vblank || !MODE2_DISPLAY_ON(v);
+    uint32_t slots = blanked ? (MODE4_H40(v) ? 205u : 166u)
+                             : (MODE4_H40(v) ? 18u  : 16u);
+    uint32_t cost = (slot_cost * 488u * 16u) / slots;
+    uint32_t oldest = s_fifo_done[s_fifo_oldest];
+    if (oldest > now) {                       /* FIFO full: 68K waits */
+        uint32_t wait = (oldest - now + 15u) >> 4;
+        s_pending_68k_stall += wait;
+        now += wait << 4;
+    }
+    uint32_t newest = s_fifo_done[(s_fifo_oldest + 3u) & 3u];
+    uint32_t start = newest > now ? newest : now;
+    s_fifo_done[s_fifo_oldest] = start + cost;
+    s_fifo_oldest = (s_fifo_oldest + 1u) & 3u;
+    s_fifo_last = now;
+}
 
 uint32_t gvdp_consume_68k_stall(GVDP *v)
 {
@@ -300,8 +461,10 @@ static void dma_run_vram_copy(GVDP *v)
  * supplies the fill byte (hardware behaviour). */
 static void dma_run_vram_fill_data(GVDP *v, uint16_t value)
 {
-    uint32_t len = dma_length(v);
-    uint8_t fill = (uint8_t)(value >> 8);
+    uint32_t len   = dma_length(v);
+    uint32_t total = len + 2u;          /* payload + palavra disparadora */
+    uint8_t  fill  = (uint8_t)(value >> 8);
+
     /* The triggering write itself lands normally first. */
     vram_write_word(v, v->address, value);
     v->address = (uint16_t)(v->address + REG_AUTOINC(v));
@@ -310,6 +473,10 @@ static void dma_run_vram_fill_data(GVDP *v, uint16_t value)
         v->address = (uint16_t)(v->address + REG_AUTOINC(v));
     }
     v->dma_fill_pending = 0;
+
+    /* A VRAM ja esta final; a partir daqui so o relogio de ocupacao
+     * (bit 0x0002) corre, em fill_tick() a cada linha. */
+    fill_arm(v, total);
 }
 
 static void maybe_start_dma(GVDP *v)
@@ -381,6 +548,8 @@ void gvdp_write_data(GVDP *v, uint16_t value)
              v->dma_fill_pending ? GVDP_SKIP_FILL_TRIGGER : 0);
     if (v->dma_fill_pending) { dma_run_vram_fill_data(v, value); return; }
 
+    fifo_write_timing(v, ((v->code & 0x0F) == CODE_CRAM_WRITE ||
+                          (v->code & 0x0F) == CODE_VSRAM_WRITE) ? 1u : 2u);
     switch (v->code & 0x0F) {
         case CODE_VRAM_WRITE:  vram_write_word(v, v->address, value); break;
         case CODE_CRAM_WRITE:  cram_write(v, v->address, value);      break;
@@ -435,7 +604,7 @@ uint16_t gvdp_peek_status(const GVDP *v)
     if (v->sprite_collision) s |= 0x0020;
     if (v->in_vblank)        s |= 0x0008;
     if (v->in_hblank)        s |= 0x0004;
-    if (v->dma_active)       s |= 0x0002;
+    if (v->dma_active || gvdp_fill_busy(v)) s |= 0x0002;
     return s;
 }
 
@@ -450,7 +619,7 @@ uint16_t gvdp_read_control(GVDP *v)
     if (v->sprite_collision) s |= 0x0020;
     if (v->in_vblank)        s |= 0x0008;
     if (v->in_hblank)        s |= 0x0004;
-    if (v->dma_active)       s |= 0x0002;
+    if (v->dma_active || gvdp_fill_busy(v)) s |= 0x0002;
     v->vint_pending = 0;
     /* Advance a phantom H-blank between status reads so 68K routines that pace
      * on the H-blank flag (e.g. Sonic 1's SEGA-chant DAC feeder, which polls
@@ -487,11 +656,14 @@ unsigned gvdp_begin_scanline(GVDP *v, int line)
         v->hint_counter = REG_HINT_RATE(v);
         if (line == active_h) {        /* entering vblank                     */
             v->in_vblank = 1;
+            fifo_reset();
             v->vint_pending = 1;
             if (MODE2_VINT_ON(v)) irq |= GVDP_IRQ_VBLANK;
         }
     }
     if (line == 0) v->in_vblank = 0;
+    fill_tick(v);
+
     return irq;
 }
 

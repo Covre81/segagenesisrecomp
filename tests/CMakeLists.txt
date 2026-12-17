@@ -348,6 +348,55 @@ add_executable(vdp_sprite_limit_test runtime/vdp_sprite_limit_test.c
 target_include_directories(vdp_sprite_limit_test PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../runner/video")
 add_test(NAME vdp_sprite_limit COMMAND vdp_sprite_limit_test)
 
+add_executable(vdp_fifo_stall_test runtime/vdp_fifo_stall_test.c
+    "${CMAKE_CURRENT_LIST_DIR}/../runner/video/genesis_vdp.c")
+target_include_directories(vdp_fifo_stall_test PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../runner/video")
+add_test(NAME vdp_fifo_stall COMMAND vdp_fifo_stall_test)
+
+add_executable(vdp_rollback_active_test runtime/vdp_rollback_active_test.c
+    "${CMAKE_CURRENT_LIST_DIR}/../runner/video/genesis_vdp.c")
+target_include_directories(vdp_rollback_active_test PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../runner/video")
+add_test(NAME vdp_rollback_active COMMAND vdp_rollback_active_test)
+
+# GA-7: VRAM fill busy (status bit 0x0002) and 68K->VRAM DMA x2 stall.
+add_executable(vdp_fill_busy_test runtime/vdp_fill_busy_test.c
+    "${CMAKE_CURRENT_LIST_DIR}/../runner/video/genesis_vdp.c")
+target_include_directories(vdp_fill_busy_test PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../runner/video")
+add_test(NAME vdp_fill_busy COMMAND vdp_fill_busy_test)
+
+add_executable(vdp_dma_stall_test runtime/vdp_dma_stall_test.c
+    "${CMAKE_CURRENT_LIST_DIR}/../runner/video/genesis_vdp.c")
+target_include_directories(vdp_dma_stall_test PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../runner/video")
+add_test(NAME vdp_dma_stall COMMAND vdp_dma_stall_test)
+
+# GA-7: header-only scheduler helpers (cycle carry, DRAM refresh, ROM mirror).
+foreach(_ga7_test IN ITEMS cycle_carry cycle_carry_positive cycle_refresh
+                           cycle_refresh_charge cycle_refresh_gate rom_mirror)
+    add_executable(${_ga7_test}_test runtime/${_ga7_test}_test.c)
+    target_include_directories(${_ga7_test}_test PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../runner")
+    set_property(TARGET ${_ga7_test}_test PROPERTY C_STANDARD 11)
+    add_test(NAME ${_ga7_test} COMMAND ${_ga7_test}_test)
+endforeach()
+
+# GA-7: version register layout ($A10001); _Static_assert needs C11.
+add_executable(gbus_version_test runtime/gbus_version_test.c)
+target_include_directories(gbus_version_test PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../runner/video")
+set_property(TARGET gbus_version_test PROPERTY C_STANDARD 11)
+add_test(NAME gbus_version COMMAND gbus_version_test)
+
+# GA-7: integration through the real bus (gbus_init / gbus_read8 / gbus_read16):
+# $A10001 == 0xA0, ROM mirror visible at $090000/$0FFFFF/$3FFFFE, plus a text
+# tripwire that glue_init() still calls glue_rom_mirror() (argv[1] = glue.c).
+add_executable(genesis_bus_ga7_integration_test runtime/genesis_bus_ga7_integration_test.c
+    "${CMAKE_CURRENT_LIST_DIR}/../runner/video/genesis_bus.c")
+target_include_directories(genesis_bus_ga7_integration_test PRIVATE
+    "${CMAKE_CURRENT_LIST_DIR}/../runner"
+    "${CMAKE_CURRENT_LIST_DIR}/../runner/video")
+set_property(TARGET genesis_bus_ga7_integration_test PROPERTY C_STANDARD 11)
+add_test(NAME genesis_bus_ga7_integration COMMAND genesis_bus_ga7_integration_test
+    "${CMAKE_CURRENT_LIST_DIR}/../runner/glue.c")
+set_tests_properties(genesis_bus_ga7_integration PROPERTIES FAIL_REGULAR_EXPRESSION "FALHA")
+
 add_executable(vdp_host_sprite_test runtime/vdp_host_sprite_test.c
     "${CMAKE_CURRENT_LIST_DIR}/../runner/video/genesis_vdp.c"
     "${CMAKE_CURRENT_LIST_DIR}/../runner/video/genesis_machine.c"

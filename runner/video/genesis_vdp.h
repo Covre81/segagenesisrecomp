@@ -199,6 +199,24 @@ uint16_t gvdp_peek_status(const GVDP *v);
 uint32_t gvdp_rb_pending_stall(void);
 void     gvdp_rb_set_pending_stall(uint32_t v);
 uint32_t gvdp_consume_68k_stall(GVDP *v);
+/* 68K -> VDP data-port write FIFO timing (4 entries). The host gives the VDP a
+ * clock in 68K cycles (the same axis the generated code charges per
+ * instruction). With no clock set the model is off and writes never stall. */
+void     gvdp_set_68k_clock(uint32_t (*now)(void));
+
+/* Estado do FIFO de escrita 68K->VDP para rollback. MESMA regra de
+ * s_pending_68k_stall / gvdp_fill_state_t: vive fora de GVDP porque a struct
+ * e copiada crua no save state. Tempos em 1/16 de ciclo (a taxa 488/slots nao
+ * deriva). s_68k_now e ponteiro de funcao e NAO entra aqui. */
+typedef struct {
+    uint32_t done[4];    /* fim de ocupacao de cada entrada do anel (1/16 cyc) */
+    uint32_t oldest;     /* indice do anel da entrada mais antiga (0..3)       */
+    uint32_t last;       /* tempo da ultima escrita (1/16 cyc)                 */
+    uint32_t valid;      /* anel inicializado                                  */
+} gvdp_fifo_state_t;
+
+void gvdp_rb_fifo_get(gvdp_fifo_state_t *out);
+void gvdp_rb_fifo_set(const gvdp_fifo_state_t *in);
 
 /* ---- Always-on VDP event ring ---------------------------------------------
  * Port-level flight recorder: every register write, completed control
@@ -310,5 +328,22 @@ const char *gvdp_plane_implementation(void);
  * of interrupts that should fire this line. */
 enum { GVDP_IRQ_HBLANK = 1, GVDP_IRQ_VBLANK = 2 };
 unsigned gvdp_begin_scanline(GVDP *v, int line);
+
+/* ------------------------------------------------------------------ */
+/* Estado do VRAM-fill em andamento.                                   */
+/* FICA FORA DA STRUCT GVDP de proposito: sizeof(GVDP) e assertado e   */
+/* a struct e copiada crua no rollback. Mesma regra ja usada por      */
+/* s_pending_68k_stall / gvdp_rb_pending_stall().                     */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    uint32_t active;      /* fill em andamento (bit 0x0002 do status)  */
+    uint32_t remaining;   /* bytes que faltam "consumir" (so timing)   */
+} gvdp_fill_state_t;
+
+/* Definidas em genesis_vdp.c */
+int  gvdp_fill_busy(const GVDP *v);              /* 1 se fill em andamento */
+void gvdp_rb_fill_get(gvdp_fill_state_t *out);   /* snapshot p/ rollback   */
+void gvdp_rb_fill_set(const gvdp_fill_state_t *in);
 
 #endif /* GENESIS_VDP_H */

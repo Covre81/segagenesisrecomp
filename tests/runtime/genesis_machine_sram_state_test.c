@@ -116,6 +116,27 @@ void gvdp_rb_set_pending_stall(uint32_t v)
     (void)v;
 }
 
+void gvdp_rb_fill_get(gvdp_fill_state_t *out)
+{
+    out->active    = 0;
+    out->remaining = 0;
+}
+
+void gvdp_rb_fill_set(const gvdp_fill_state_t *in)
+{
+    (void)in;
+}
+
+void gvdp_rb_fifo_get(gvdp_fifo_state_t *out)
+{
+    memset(out, 0, sizeof *out);
+}
+
+void gvdp_rb_fifo_set(const gvdp_fifo_state_t *in)
+{
+    (void)in;
+}
+
 int gvdp_render_scanline(GVDP *v, int line, uint8_t *out)
 {
     (void)v;
