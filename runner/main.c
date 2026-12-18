@@ -3973,6 +3973,13 @@ session_begin:;
          * accessors the cmd_server uses. Auto-exit if the script
          * ran an EXIT directive. */
         if (input_script_active()) {
+            static int s_main_ior_init = 0, s_main_ior_on = 0;
+            if (!s_main_ior_init) {
+                const char *e = getenv("GA_INPUT_ON_RTE");
+                s_main_ior_on = (e && e[0] == '1') ? 1 : 0;
+                s_main_ior_init = 1;
+            }
+            if (!s_main_ior_on)
             input_script_tick(frame_num, glue_peek8, glue_peek16,
                               glue_poke8, glue_poke16, glue_poke32);
             {

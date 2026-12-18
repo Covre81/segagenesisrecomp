@@ -397,6 +397,10 @@ add_test(NAME genesis_bus_ga7_integration COMMAND genesis_bus_ga7_integration_te
     "${CMAKE_CURRENT_LIST_DIR}/../runner/glue.c")
 set_tests_properties(genesis_bus_ga7_integration PROPERTIES FAIL_REGULAR_EXPRESSION "FALHA")
 
+add_executable(input_on_rte_test runtime/input_on_rte_test.c)
+target_include_directories(input_on_rte_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../runner)
+add_test(NAME input_on_rte_test COMMAND input_on_rte_test)
+
 add_executable(vdp_host_sprite_test runtime/vdp_host_sprite_test.c
     "${CMAKE_CURRENT_LIST_DIR}/../runner/video/genesis_vdp.c"
     "${CMAKE_CURRENT_LIST_DIR}/../runner/video/genesis_machine.c"
