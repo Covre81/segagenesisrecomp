@@ -7,6 +7,8 @@
  */
 
 #include "glue.h"
+#include "input_script.h"
+#include "input_on_rte.h"
 #if GENESIS_HD_JOBS
 #include "video/genesis_raster_jobs.h"
 #endif
@@ -933,6 +935,14 @@ static int interleave_irq_on(void) {
 uint32_t g_68k_stamp_rebase = 0;
 extern uint32_t machine_z80_stamp(void);   /* raster cursor, master cycles */
 
+static void ga_ior_tick_bridge(uint64_t f) {
+    input_script_tick(f, glue_peek8, glue_peek16, glue_poke8, glue_poke16, glue_poke32);
+}
+static void ga_ior_set_pad_bridge(int port, uint16_t buttons) {
+    extern void machine_set_pad(int port, uint16_t buttons);
+    machine_set_pad(port, buttons);
+}
+
 static void own_deliver_vint(GVDP *vdp)
 {
     const uint32_t STK = g_game_layout.intr_stack;
@@ -973,6 +983,34 @@ static void own_deliver_vint(GVDP *vdp)
     s_irq_cycle_debt += g_audio_cycle_counter - cyc_before;
     if (s_irq_cycle_debt)
         s_irq_cycle_debt_level = 6;
+    /* GA_INPUT_ON_RTE (oracle, env-gated, off by default): advance input_script
+     * once per V-int RTE (matching BlastEm oracle_bl.py) instead of per wall frame,
+     * and propagate ports 0/1 immediately via machine_set_pad. */
+    {
+        static int               s_ior_init = 0;
+        static GaInputOnRteState s_ior_st   = { 0, 0 };
+        static const uint16_t    kIorBits[8] = {
+            GPAD_UP, GPAD_DOWN, GPAD_LEFT, GPAD_RIGHT,
+            GPAD_B,  GPAD_C,    GPAD_A,    GPAD_START
+        };
+        if (!s_ior_init) {
+            const char *e = getenv("GA_INPUT_ON_RTE");
+            s_ior_st.on = (e && e[0] == '1') ? 1 : 0;
+            s_ior_init = 1;
+        }
+        if (ga_input_on_rte_step(&s_ior_st, input_script_active() ? 1 : 0,
+                                 ga_ior_tick_bridge, input_script_player_mask,
+                                 ga_ior_set_pad_bridge, kIorBits)) {
+            char dp[260];
+            if (input_script_take_ram_dump(dp, sizeof(dp))) {
+                FILE *df = fopen(dp, "wb");
+                if (df) {
+                    fwrite(&g_ram[0], 1, 0x10000, df);
+                    fclose(df);
+                }
+            }
+        }
+    }
     /* GA_RTE_DUMP (oracle, env-gated, off by default): append the 16 KB of
      * work RAM $FFC000-$FFFFFF once per V-int handler return, for byte-exact
      * comparison against BlastEm (tools: oracle.py compare). */
