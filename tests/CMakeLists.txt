@@ -592,3 +592,31 @@ if(GENESIS_ENGINE_WORK_TESTS)
     include("${CMAKE_CURRENT_LIST_DIR}/runtime/engine_work.cmake")
     include("${CMAKE_CURRENT_LIST_DIR}/runtime/audio_work.cmake")
 endif()
+
+add_executable(cycle_carry_pollff_test runtime/cycle_carry_pollff_test.c)
+target_include_directories(cycle_carry_pollff_test PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../runner")
+set_property(TARGET cycle_carry_pollff_test PROPERTY C_STANDARD 11)
+add_test(NAME cycle_carry_pollff COMMAND cycle_carry_pollff_test)
+
+add_executable(z80_bank_stall_test runtime/z80_bank_stall_test.c ../runner/video/genesis_bus.c)
+target_include_directories(z80_bank_stall_test PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../runner" "${CMAKE_CURRENT_LIST_DIR}/../runner/video")
+set_property(TARGET z80_bank_stall_test PROPERTY C_STANDARD 11)
+add_test(NAME z80_bank_stall COMMAND z80_bank_stall_test)
+
+add_executable(vblank_assert_point_test runtime/vblank_assert_point_test.c
+    "${CMAKE_CURRENT_LIST_DIR}/../runner/video/genesis_machine.c")
+target_include_directories(vblank_assert_point_test PRIVATE
+    "${CMAKE_CURRENT_LIST_DIR}/../runner"
+    "${CMAKE_CURRENT_LIST_DIR}/../runner/video"
+    "${CMAKE_CURRENT_LIST_DIR}/../runner/external/superzazu")
+add_test(NAME vblank_assert_point COMMAND vblank_assert_point_test)
+
+add_executable(irq_vpa_entry_test runtime/irq_vpa_entry_test.c)
+target_include_directories(irq_vpa_entry_test PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../runner")
+set_property(TARGET irq_vpa_entry_test PROPERTY C_STANDARD 11)
+add_test(NAME irq_vpa_entry_test COMMAND irq_vpa_entry_test)
+
+add_executable(test_cycle_refresh runtime/test_cycle_refresh.c)
+target_include_directories(test_cycle_refresh PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../runner")
+set_property(TARGET test_cycle_refresh PROPERTY C_STANDARD 11)
+add_test(NAME cycle_refresh_blastem COMMAND test_cycle_refresh)

@@ -563,6 +563,8 @@ void snd_trace_z80(uint16_t o,uint8_t v,int w){(void)o;(void)v;(void)w;}
 void snd_trace_busreq(const char*s,int v){(void)s;(void)v;}
 void audio_event_push(uint32_t stamp,uint8_t port,uint8_t value){(void)stamp;(void)port;(void)value;++audio_events;}
 void glue_charge_68k_stall(uint32_t cycles){dma_stalls+=cycles;segacd_coordinator_main_stall(&coordinator,cycles);}
+uint32_t glue_bus_enter(uint32_t a){(void)a;return 0u;}
+void glue_bus_exit(uint32_t a){(void)a;}
 static M68kStepBusResult read8(void*u,uint32_t a,uint8_t*v){(void)u;host_bus_stamp();*v=gbus_read8(&genesis,a);observe_input(a,*v);return M68K_BUS_OK;}
 static M68kStepBusResult read16(void*u,uint32_t a,uint16_t*v){(void)u;host_bus_stamp();*v=gbus_read16(&genesis,a);observe_input(a,*v);return M68K_BUS_OK;}
 static M68kStepBusResult write8(void*u,uint32_t a,uint8_t v){(void)u;host_bus_stamp();gbus_write8(&genesis,a,v);return M68K_BUS_OK;}

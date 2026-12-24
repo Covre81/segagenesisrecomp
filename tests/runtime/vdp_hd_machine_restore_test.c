@@ -14,6 +14,9 @@ void gbus_z80_write(GenesisBus *b,uint16_t a,uint8_t v){(void)b;(void)a;(void)v;
 void gbus_init(GenesisBus *b,GVDP *v){(void)b;(void)v;abort();}
 void z80_init(z80 *z){(void)z;abort();}
 void z80_step(z80 *z){(void)z;abort();}
+
+void glue_charge_z80_bus_stall(uint32_t cycles) { (void)cycles; }
+uint32_t gbus_consume_z80_68k_stall(GenesisBus *b) { (void)b; return 0u; }
 void glue_run_game_chunk(uint32_t c){(void)c;abort();}
 void glue_own_interrupt(int l,GVDP *v){(void)l;(void)v;abort();}
 int glue_own_vint_service_latched(GVDP *v){(void)v;abort();}

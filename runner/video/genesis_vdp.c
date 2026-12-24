@@ -330,7 +330,9 @@ static void dma_run_68k_to_vdp(GVDP *v)
      * earlier than hardware. */
     {
         int blanked = v->in_vblank || !MODE2_DISPLAY_ON(v);
-        uint32_t slots = blanked ? (MODE4_H40(v) ? 205u : 166u)
+        /* H40 blanked: 210 VDP slots/line - 6 DRAM refresh slots = 204 DMA slots/line.
+         * Exact NTSC line rate: 3420 master cycles / 7 = 488.5714 68K cycles/line. */
+        uint32_t slots = blanked ? (MODE4_H40(v) ? 204u : 166u)
                                  : (MODE4_H40(v) ? 18u  : 16u);
         /* O registro de DMA 68K->VDP conta WORDS. Um word para VRAM ocupa dois
          * slots de raster (leitura do 68K + escrita na VRAM, ambas gateadas
@@ -338,7 +340,7 @@ static void dma_run_68k_to_vdp(GVDP *v)
          * (code & 0x0F == CODE_VRAM_WRITE); os demais mantem 1x. */
         uint32_t units = ((v->code & 0x0F) == CODE_VRAM_WRITE)
                        ? len_words * 2u : len_words;
-        uint32_t charge = (uint32_t)(((uint64_t)units * 488u) / slots);
+        uint32_t charge = (uint32_t)(((uint64_t)units * 3420u) / ((uint64_t)slots * 7u));
         s_pending_68k_stall += charge;
 #ifdef GEN_DEV_TRACE
         /* [DMA-STALL] any single 68K->VDP transfer charging more than ~half a

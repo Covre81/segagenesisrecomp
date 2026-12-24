@@ -4,6 +4,7 @@
  * Z80, and our VDP, delivering V/H interrupts. Original implementation.
  */
 #include "genesis_machine.h"
+#include "../cycle_carry.h"
 #if GENESIS_HD_JOBS
 #include "genesis_raster_jobs.h"
 #endif
@@ -220,9 +221,12 @@ static void machine_wire_pointers(void)
     g_machine.z80.userdata       = &g_machine.bus;
 }
 
+static uint32_t s_m68k_line_rem = 0u;
+
 void machine_init(void)
 {
     memset(&g_machine, 0, sizeof(g_machine));
+    s_m68k_line_rem = 0u;
     gvdp_init(&g_machine.vdp);
     gbus_init(&g_machine.bus, &g_machine.vdp);
     z80_init(&g_machine.z80);       /* superzazu power-on defaults */
@@ -572,19 +576,6 @@ void machine_run_frame_ex(GenesisScanlineSink sink, void *user,
         s_line_base = (uint32_t)line * MASTER_PER_LINE;
         s_z80_off   = 0;   /* 68K writes during the chunk below land at the line start */
 
-        /* Advance the recompiled 68K ~one scanline (it parks at WaitForVBlank). */
-        glue_run_game_chunk(M68K_PER_LINE);
-
-        /* If a prior V-int was latched while the 68K had IRQs masked (e.g. a
-         * move #$2700,sr screen transition), deliver it now that the chunk above
-         * may have dropped the mask — keeps v_vblank_count in step with the
-         * oracle instead of losing the masked V-int. */
-        glue_own_vint_service_latched(&m->vdp);
-        glue_own_hint_service_latched(&m->vdp);
-
-        /* Step the Z80 (SMPS driver) for its share of the line. */
-        step_z80(m, Z80_PER_LINE);
-
         /* Deliver interrupts to the 68K (and the Z80 at vblank). */
         if (irq & GVDP_IRQ_VBLANK) {
             /* Assert the Z80 vblank IRQ and LEAVE it pending — the Z80 takes it
@@ -615,6 +606,22 @@ void machine_run_frame_ex(GenesisScanlineSink sink, void *user,
 #endif
             glue_own_interrupt(6, &m->vdp);
         }
+
+        /* Drain Z80->68K bank-window bus-arbitration stalls from prior line. */
+        { uint32_t z80_stall = gbus_consume_z80_68k_stall(&m->bus);
+          if (z80_stall) glue_charge_z80_bus_stall(z80_stall); }
+        /* Advance the recompiled 68K ~one scanline (it parks at WaitForVBlank). */
+        glue_run_game_chunk(glue_m68k_line_cycles(&s_m68k_line_rem));
+
+        /* If a prior V-int was latched while the 68K had IRQs masked (e.g. a
+         * move #$2700,sr screen transition), deliver it now that the chunk above
+         * may have dropped the mask — keeps v_vblank_count in step with the
+         * oracle instead of losing the masked V-int. */
+        glue_own_vint_service_latched(&m->vdp);
+        glue_own_hint_service_latched(&m->vdp);
+
+        /* Step the Z80 (SMPS driver) for its share of the line. */
+        step_z80(m, Z80_PER_LINE);
 
         /* Render + emit active scanlines. In interlace mode 2 each raster
          * line yields TWO output rows (the even and odd fields' lines,

@@ -97,6 +97,7 @@ uint32_t  g_vblank_threshold   = 109312;  /* scanline 224 × 488 cycles */
  * instead of collapsing the handler's register burst onto a single
  * FM-sample boundary (the "boop/squelch" artifact). */
 uint32_t  g_audio_cycle_counter = 0;
+static uint64_t s_m68k_total_cycles = 0ull;
 /* NTSC wall-frame cycle budget — used in CYCLE_ACCURATE mode to cap
  * game-fiber work at hardware rate. 262 scanlines × 488 cycles each. */
 #define NTSC_CYCLES_PER_WALL_FRAME GENESIS_NATIVE_WALL_FRAME_CYCLES
@@ -659,7 +660,8 @@ static int create_game_fiber(uint32_t resume_pc)
 #include "cycle_carry.h"
 #include "rom_mirror.h"
 #include "cycle_refresh.h"
-static uint32_t s_refresh_counter;
+#include "irq_entry_timing.h"
+static GlueRefresh s_refresh;
 int ga_display_on(void); /* DRAM refresh gate, see cycle_refresh.h */
 static MainCpuClock s_main_cpu_clock;
 static uint32_t s_main_cpu_stalls;
@@ -687,6 +689,7 @@ int glue_state_boundary_ready(void)
  * sound. glue_run_game_chunk drains this debt at M68K_PER_LINE per scanline
  * before resuming main-loop work. Only ever nonzero on the own backend. */
 static uint32_t s_irq_cycle_debt = 0;
+static uint32_t s_z80_bus_stall_debt = 0;
 /* Interrupt level whose atomically-executed handler owns the outstanding
  * raster debt. A second level-6 interrupt cannot be accepted while the real
  * 68000 would still be inside the previous level-6 handler. */
@@ -716,8 +719,9 @@ void glue_run_game_chunk(uint32_t cycles)
     if (s_state_parked && !g_game_spec.state_boundary_at_frame_end) return;
     if (!s_game_running || !s_game_fiber)
         return;
-    if (s_game_yielded_vblank)
+    if (s_game_yielded_vblank) {
         return;
+    }
 #if SONIC_REVERSE_DEBUG
     /* Tier 2: game fiber has parked at a breakpoint. Keep DoCycles
      * no-opping until Iterate returns to main.c, where rdb_park_drain
@@ -763,11 +767,18 @@ void glue_run_game_chunk(uint32_t cycles)
      * ended on a yield that did NOT finish the line (IRQPOLL/SPIN/Z80POLL):
      * that CPU time is still owed to the guest. */
     {
-        int carry_positive = (s_yield_site == GLUE_YIELD_IRQPOLL) ||
-                             (s_yield_site == GLUE_YIELD_SPIN)    ||
-                             (s_yield_site == GLUE_YIELD_Z80POLL);
-        s_cycle_budget = glue_carry_budget_site(s_cycle_budget, cycles,
-                                                carry_positive);
+        _Static_assert(GLUE_YIELD_SPIN == 3 && GLUE_YIELD_Z80POLL == 4 &&
+                       GLUE_YIELD_IRQPOLL == 5 && GLUE_YIELD_POLLFF == 8,
+                       "GlueYieldSite numeric values must match cycle_carry.h");
+        s_cycle_budget = glue_carry_budget_for_site(s_cycle_budget, cycles,
+                                                    (int)s_yield_site);
+    }
+    if (s_z80_bus_stall_debt) {
+        uint32_t d = s_z80_bus_stall_debt;
+        s_z80_bus_stall_debt = 0u;
+        g_audio_cycle_counter += d;
+        g_cycle_accumulator += d;
+        s_cycle_budget -= (int32_t)d;
     }
     s_budget_cyc_seen = g_audio_cycle_counter;  /* drain from here (see check_cycle_budget) */
     s_interleave_active = 1;
@@ -795,6 +806,95 @@ void glue_run_game_chunk(uint32_t cycles)
  * queue-read where hardware places it after (the S3 giant-ring entry-sound
  * kill). */
 uint64_t g_chunk_yield_count = 0;
+
+static int s_rf_mode = -1;
+static int rf_diag_mode(void)
+{
+    if (s_rf_mode < 0) {
+        const char *nr = getenv("GA_NO_REFRESH");
+        const char *m  = getenv("GA_REFRESH_MODE");
+        if (nr && nr[0] == '1') s_rf_mode = 7; /* 0% refresh */
+        else if (!m || !m[0]) s_rf_mode = 0; /* default: full E1a */
+        else if (strcmp(m, "none") == 0) s_rf_mode = 7;      /* 0% refresh */
+        else if (strcmp(m, "vdp_only") == 0) s_rf_mode = 1;
+        else if (strcmp(m, "half") == 0) s_rf_mode = 2;      /* 1/128 */
+        else if (strcmp(m, "quarter") == 0) s_rf_mode = 3;   /* 1/256 */
+        else if (strcmp(m, "three_q") == 0) s_rf_mode = 4;   /* 3/256 */
+        else if (strcmp(m, "off_only") == 0) s_rf_mode = 5;  /* full E1a only when !ga_display_on() */
+        else if (strcmp(m, "half_off") == 0) s_rf_mode = 6;  /* 1/128 only when !ga_display_on() */
+        else s_rf_mode = 0;
+    }
+    return s_rf_mode;
+}
+
+static uint32_t rf_scale_delay(uint32_t d, int mode)
+{
+    if (mode == 2 || mode == 6) return d / 2u; /* 1 per 128 */
+    if (mode == 3) return d / 4u; /* approx 1 per 256 */
+    if (mode == 4) return (d * 3u) / 4u;
+    return d;
+}
+
+uint32_t glue_cycle_now(void)
+{
+    return (uint32_t)g_audio_cycle_counter;
+}
+
+static void glue_refresh_commit(uint32_t delay)
+{
+    if (delay == 0u) return;
+    g_audio_cycle_counter += delay;
+}
+
+int glue_bus_class(uint32_t addr)
+{
+    addr &= 0xFFFFFFu;
+    if (addr >= 0xC00000u && addr < 0xC00020u) return GLUE_BUS_VDP_IO;
+    if (addr >= 0xA00000u && addr < 0xA11300u) return GLUE_BUS_VDP_IO;
+    return GLUE_BUS_NORMAL;
+}
+
+uint32_t glue_bus_enter(uint32_t addr)
+{
+    uint32_t now;
+    if (!s_interleave_active || s_in_vblank_service) return 0u;
+    now = glue_cycle_now();
+    switch (glue_bus_class(addr)) {
+    case GLUE_BUS_VDP_IO:
+        {
+            int m = rf_diag_mode();
+            uint32_t w = glue_z80_bus_wait_cycles(addr);
+            uint32_t d;
+            if ((m == 5 || m == 6) && ga_display_on()) {
+                glue_refresh_dma_reset(&s_refresh, now);
+                glue_refresh_commit(w);
+                return w;
+            }
+            d = glue_refresh_free_access(&s_refresh, now);
+            if (m == 7) {
+                d = 0u;
+            } else if (m == 2 || m == 3 || m == 4 || m == 6) {
+                d = rf_scale_delay(d, m);
+            }
+            glue_refresh_commit(d + w);
+            return d + w;
+        }
+    case GLUE_BUS_NORMAL:
+        /* BlastEm: RAM/ROM accesses do NOT call gen_update_refresh;
+         * refresh is only charged at sync_components (chunk yield) and
+         * VDP/IO (free_access + no_wait). */
+        return 0u;
+    default:
+        return 0u;
+    }
+}
+
+void glue_bus_exit(uint32_t addr)
+{
+    if (!s_interleave_active || s_in_vblank_service) return;
+    if (glue_bus_class(addr) != GLUE_BUS_VDP_IO) return;
+    glue_refresh_no_wait(&s_refresh, glue_cycle_now());
+}
 static void check_cycle_budget(void)
 {
     if (s_interleave_active && !s_in_vblank_service) {
@@ -808,27 +908,29 @@ static void check_cycle_budget(void)
             g_audio_cycle_counter -= elapsed - scaled;
             now = g_audio_cycle_counter;
         }
-        /* Refresh de DRAM (BlastEm): 2 ciclos a cada 128 executados, cobrados
-         * do budget da linha; stalls de DMA/FIFO ficam fora e zeram o contador.
-         * PROVISORIO (GA-7 known limitation): o gate de display e a taxa sao
-         * um ajuste temporario; a regra exata do BlastEm (escrita na porta do
-         * VDP avanca o contador sem cobrar, gen_update_refresh_no_wait) ainda
-         * precisa ser confirmada. Desvio medido: +64 linhas na carga 1172. */
-        {
-            uint32_t rf = 0;
-            if (now > s_budget_cyc_seen && now - s_budget_cyc_seen < 2000000u) {
-                uint32_t d = now - s_budget_cyc_seen;
-                uint32_t ex = d > s_main_cpu_stalls ? d - s_main_cpu_stalls : 0u;
-                rf = glue_refresh_charge_gated(&s_refresh_counter, ex, ga_display_on());
-            }
-            if (s_main_cpu_stalls) glue_refresh_reset(&s_refresh_counter);
-            s_cycle_budget -= (int32_t)rf;
+        if (s_main_cpu_stalls) {
+            glue_refresh_dma_reset(&s_refresh, now);
         }
         s_main_cpu_stalls = 0;
-        if (now > s_budget_cyc_seen)
-            s_cycle_budget -= (int32_t)(now - s_budget_cyc_seen);
-        s_budget_cyc_seen = now;   /* also re-syncs after the per-frame reset */
+        s_cycle_budget -= glue_budget_drain_delta(now, &s_budget_cyc_seen);
         if (s_cycle_budget <= 0) {
+            /* BlastEm sync_components (genesis.c:570): charge refresh at sync boundary */
+            int rf_m = rf_diag_mode();
+            if (rf_m != 1) {
+                if ((rf_m == 5 || rf_m == 6) && ga_display_on()) {
+                    glue_refresh_dma_reset(&s_refresh, now);
+                } else {
+                    uint32_t rf_sync = glue_refresh_update(&s_refresh, now);
+                    if (rf_m != 7) {
+                        if (rf_m == 2 || rf_m == 3 || rf_m == 4 || rf_m == 6) rf_sync = rf_scale_delay(rf_sync, rf_m);
+                        if (rf_sync) {
+                            g_audio_cycle_counter += rf_sync;
+                            s_cycle_budget -= (int32_t)rf_sync;
+                            s_budget_cyc_seen = g_audio_cycle_counter;
+                        }
+                    }
+                }
+            }
             /* This is a real cooperative yield to the scanline scheduler.
              * Keep the bus watchdog's "without yield" window aligned with
              * the instruction watchdog, which glue_run_game_chunk resets on
@@ -841,9 +943,6 @@ static void check_cycle_budget(void)
             { char stack_marker; game_stack_note("cycle-budget", &stack_marker); }
             yield_to_main(GLUE_YIELD_BUDGET);
         } else if (latched_vint_unmasked()) {
-            /* Backstop for mask-lowering paths that do not report through
-             * glue_sr_written (an RTE used as a jump, say): deliver at the
-             * next bus access instead of the next chunk boundary. */
             s_watchdog_counter = 0;
             yield_to_main(GLUE_YIELD_IRQPOLL);
         }
@@ -870,6 +969,11 @@ void glue_sr_written(void)
  * axis (hardware time passes during the freeze), drains the interleave budget
  * via check_cycle_budget's delta on the next bus access (main-loop DMA), and
  * is picked up as raster debt by the own-backend handler paths (V-int DMA). */
+void glue_charge_z80_bus_stall(uint32_t cycles)
+{
+    s_z80_bus_stall_debt += cycles;
+}
+
 void glue_charge_68k_stall(uint32_t cycles)
 {
     g_audio_cycle_counter += cycles;
@@ -967,7 +1071,12 @@ static void own_deliver_vint(GVDP *vdp)
      * generated code bumps g_audio_cycle_counter per instruction, including
      * through the handler). See s_irq_cycle_debt. */
     uint32_t cyc_before = g_audio_cycle_counter;
-    if(precise) { g_audio_cycle_counter+=44; g_cycle_accumulator+=44; }
+    {
+        uint32_t irq_entry = glue_irq_entry_cycles(
+            s_m68k_total_cycles + (uint64_t)g_audio_cycle_counter);
+        g_audio_cycle_counter += irq_entry;
+        g_cycle_accumulator += irq_entry;
+    }
 #ifdef GEN_DEV_TRACE
     /* Snapshot the VBlank routine byte BEFORE the handler consumes it — the
      * giant-spin probe needs to know whether the dispatch input was valid. */
@@ -980,6 +1089,14 @@ static void own_deliver_vint(GVDP *vdp)
         m68k_interp_run_handler(m68k_read32(0x78) & 0xFFFFFFu);
     } else
     if (g_game_spec.call_vblank) g_game_spec.call_vblank();
+    {
+        uint32_t rf_vint = glue_refresh_update(&s_refresh, g_audio_cycle_counter);
+        if (rf_vint) {
+            g_audio_cycle_counter += rf_vint;
+            g_cycle_accumulator += rf_vint;
+            s_refresh.last_sync = g_audio_cycle_counter;
+        }
+    }
     s_irq_cycle_debt += g_audio_cycle_counter - cyc_before;
     if (s_irq_cycle_debt)
         s_irq_cycle_debt_level = 6;
@@ -1422,7 +1539,7 @@ void glue_yield_for_interrupt_poll(void)
 
     s_watchdog_counter = 0;
     { char stack_marker; game_stack_note("irq-poll", &stack_marker); }
-    yield_to_main(GLUE_YIELD_IRQPOLL);
+    yield_to_main((GlueYieldSite)GLUE_POLLFF_YIELD_SITE);
 }
 
 /* Called from main loop: start the game frame. With interleave mode,
@@ -1658,7 +1775,10 @@ void glue_end_of_wall_frame(void)
     /* Reset audio cycle stamp for next wall frame. After Phase 5 switchover,
      * audio_mixer_drain() is called right before this so the queue has
      * already been consumed with the old stamps. */
+    s_m68k_total_cycles += (uint64_t)g_audio_cycle_counter;
     g_audio_cycle_counter = 0;
+    s_budget_cyc_seen = 0u;
+    s_refresh.last_sync = 0u;
 }
 
 void glue_set_callbacks(const void *callbacks)
@@ -1749,6 +1869,9 @@ void glue_restart_game_fiber(uint32_t resume_pc)
     s_vblank_executed_this_frame = 0;
     g_cycle_accumulator = 0;
     g_audio_cycle_counter = 0;
+    s_m68k_total_cycles = 0ull;
+    s_z80_bus_stall_debt = 0u;
+    s_refresh.last_sync = 0u;
     s_game_stack_top = 0;
     s_game_stack_last_report = 0;
     g_rte_pending = 0;
@@ -2725,7 +2848,7 @@ size_t glue_rb_sched_save(void *dst, size_t cap)
     s.z80poll_streak       = s_z80poll_streak;
     s.in_floor             = s_in_floor;
     s.watchdog_counter     = s_watchdog_counter;
-    s.refresh_counter      = s_refresh_counter;
+    s.refresh_counter      = s_refresh.counter;
     s.split_sp_popped      = g_split_sp_popped;
     s.native_pc_scope=s_native_pc_scope;
     s.native_instruction_open=s_native_instruction_open;
@@ -2788,7 +2911,7 @@ int glue_rb_sched_load(const void *src, size_t len)
     s_z80poll_streak            = s.z80poll_streak;
     s_in_floor                  = s.in_floor;
     s_watchdog_counter          = s.watchdog_counter;
-    s_refresh_counter           = s.refresh_counter;
+    s_refresh.counter           = s.refresh_counter;
     g_split_sp_popped           = s.split_sp_popped;
     s_native_pc_scope=s.native_pc_scope;
     s_native_instruction_open=s.native_instruction_open;

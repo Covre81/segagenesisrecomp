@@ -19,6 +19,8 @@ void snd_trace_68k_write(uint16_t o,uint8_t a,uint8_t b,int req,int reset){(void
 void snd_trace_z80(uint16_t o,uint8_t v,int w){(void)o;(void)v;(void)w;}
 void snd_trace_busreq(const char*s,int v){(void)s;(void)v;}
 void glue_charge_68k_stall(uint32_t c){stalls+=c;}
+uint32_t glue_bus_enter(uint32_t a){(void)a;return 0u;}
+void glue_bus_exit(uint32_t a){(void)a;}
 void audio_event_push(uint32_t stamp,uint8_t port,uint8_t value){(void)stamp;(void)port;(void)value;++audio_events;}
 static M68kStepBusResult result(SegaCDResult r)
 {return r==SEGACD_OK?M68K_BUS_OK:r==SEGACD_WAIT?M68K_BUS_WAIT:M68K_BUS_FAULT;}

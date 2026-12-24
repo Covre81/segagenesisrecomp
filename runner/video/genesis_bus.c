@@ -7,6 +7,7 @@
  * genesis_machine.c).
  */
 #include "genesis_bus.h"
+#include "../cycle_refresh.h"
 #include "genesis_expansion.h"
 #include "genesis_version.h"
 #include "../audio/event_queue.h"
@@ -294,7 +295,7 @@ static void io_write(GenesisBus *b, uint32_t a, uint8_t v)
 }
 
 /* ---- 68K bus -------------------------------------------------------------- */
-uint16_t gbus_read16(GenesisBus *b, uint32_t a)
+static uint16_t gbus_read16_raw(GenesisBus *b, uint32_t a)
 {
     a &= 0xFFFFFFu;
     if (sram_hit(b, a)) {                                            /* SRAM    */
@@ -344,6 +345,15 @@ uint16_t gbus_read16(GenesisBus *b, uint32_t a)
     return 0xFFFFu;
 }
 
+uint16_t gbus_read16(GenesisBus *b, uint32_t a)
+{
+    uint16_t r;
+    glue_bus_enter(a);
+    r = gbus_read16_raw(b, a);
+    glue_bus_exit(a);
+    return r;
+}
+
 uint16_t gbus_peek16(const GenesisBus *b, uint32_t a)
 {
     a &= 0xFFFFFFu;
@@ -391,7 +401,7 @@ uint8_t gbus_peek8(const GenesisBus *b, uint32_t a)
     return (a & 1) ? (uint8_t)w : (uint8_t)(w >> 8);
 }
 
-void gbus_write16(GenesisBus *b, uint32_t a, uint16_t v)
+static void gbus_write16_raw(GenesisBus *b, uint32_t a, uint16_t v)
 {
     a &= 0xFFFFFFu;
     if (a >= 0xFF0000u) {                                            /* RAM     */
@@ -442,50 +452,57 @@ void gbus_write16(GenesisBus *b, uint32_t a, uint16_t v)
         return; }
 }
 
+void gbus_write16(GenesisBus *b, uint32_t a, uint16_t v)
+{
+    glue_bus_enter(a);
+    gbus_write16_raw(b, a, v);
+    glue_bus_exit(a);
+}
+
 uint8_t gbus_read8(GenesisBus *b, uint32_t a)
 {
-    /* Z80 RAM ($A00000-$A01FFF) is byte-addressable from the 68K. Reading it
-     * through the word path is wrong: gbus_read16 mirrors the addressed byte
-     * onto BOTH halves of the word, so a byte read at an ODD address returns
-     * the EVEN-neighbour byte instead of the addressed one. That corrupted the
-     * Saxman sound-driver decompression's back-reference copy
-     * (MOVE.B (A4,D4.W),(A5)+ with D4 incrementing): odd D4 read the even
-     * neighbour, so every other source byte was doubled and the rest dropped
-     * — the S2 silent-audio bug. Read Z80 RAM directly (symmetric with
-     * gbus_write8). */
-    if (a >= 0xA00000u && a < 0xA10000u && (a & 0xFFFFu) < 0x2000u)
-        return b->z80_ram[a & 0x1FFFu];
-    if (sram_hit(b, a & 0xFFFFFFu))                       /* SRAM: exact byte  */
-        return b->sram[(a & 0xFFFFFFu) - b->sram_base];
-    uint16_t w = gbus_read16(b, a & ~1u);
+    uint16_t w;
+    glue_bus_enter(a);
+    if (a >= 0xA00000u && a < 0xA10000u && (a & 0xFFFFu) < 0x2000u) {
+        uint8_t r = b->z80_ram[a & 0x1FFFu];
+        glue_bus_exit(a);
+        return r;
+    }
+    if (sram_hit(b, a & 0xFFFFFFu)) {
+        uint8_t r = b->sram[(a & 0xFFFFFFu) - b->sram_base];
+        glue_bus_exit(a);
+        return r;
+    }
+    w = gbus_read16_raw(b, a & ~1u);
+    glue_bus_exit(a);
     return (a & 1) ? (uint8_t)w : (uint8_t)(w >> 8);
 }
 
 void gbus_write8(GenesisBus *b, uint32_t a, uint8_t v)
 {
     a &= 0xFFFFFFu;
-    /* Byte writes to RAM / Z80 RAM / PSG / FM need exact targeting. */
-    if (a >= 0xFF0000u) { g_ram[a & 0xFFFFu] = v; return; }
+    glue_bus_enter(a);
+    if (a >= 0xFF0000u) { g_ram[a & 0xFFFFu] = v; glue_bus_exit(a); return; }
     if (a >= 0xA00000u && a < 0xA10000u) {
         if ((a & 0xFFFFu) < 0x2000u) { unsigned off = a & 0x1FFFu;
             snd_trace_68k_write((uint16_t)off, b->z80_ram[off], v,
-                                b->z80_busreq, b->z80_reset_off);  /* [SND-TRACE] */
-            b->z80_ram[off] = v; return; }
+                                b->z80_busreq, b->z80_reset_off);
+            b->z80_ram[off] = v; glue_bus_exit(a); return; }
         if (a >= 0xA04000u && a <= 0xA04003u) {
             uint8_t port = (uint8_t)(a & 3);
             ym_write_side_effect(b, port, v, ym_abs_68k_stamp());
-            CHIP_PC_68K(); audio_event_push(STAMP_68K(), port, v); return;
+            CHIP_PC_68K(); audio_event_push(STAMP_68K(), port, v);
+            glue_bus_exit(a); return;
         }
-        return;
+        glue_bus_exit(a); return;
     }
-    if (a == 0xC00011u) { CHIP_PC_68K(); audio_event_push(STAMP_68K(), AUDIO_PORT_PSG, v); return; }
-    if (sram_hit(b, a)) { b->sram[a - b->sram_base] = v; return; }  /* SRAM: exact byte */
-    if (a == 0xA130F1u || a == 0xA130F0u) { b->sram_enabled = (uint8_t)(v & 1); return; } /* overlay reg */
-    /* Word-aligned fall-through for VDP/IO byte writes (value on both halves). */
-    gbus_write16(b, a & ~1u, (uint16_t)((v << 8) | v));
+    if (a == 0xC00011u) { CHIP_PC_68K(); audio_event_push(STAMP_68K(), AUDIO_PORT_PSG, v); glue_bus_exit(a); return; }
+    if (sram_hit(b, a)) { b->sram[a - b->sram_base] = v; glue_bus_exit(a); return; }
+    if (a == 0xA130F1u || a == 0xA130F0u) { b->sram_enabled = (uint8_t)(v & 1); glue_bus_exit(a); return; }
+    gbus_write16_raw(b, a & ~1u, (uint16_t)((v << 8) | v));
+    glue_bus_exit(a);
 }
 
-/* ---- Z80 bus (SMPS driver's address space) -------------------------------- */
 uint8_t gbus_z80_read(GenesisBus *b, uint16_t addr)
 {
     if (addr < 0x4000u) return b->z80_ram[addr & 0x1FFFu];         /* RAM+mirror */
@@ -495,7 +512,8 @@ uint8_t gbus_z80_read(GenesisBus *b, uint16_t addr)
         return b->ym_status;
     }
     if (addr < 0x8000u) return 0xFFu;                               /* bank/PSG   */
-    /* $8000-$FFFF: banked window into the 68K bus. */
+    /* $8000-$FFFF: banked window into the 68K bus (BlastEm: +8 68K cycles). */
+    b->z80_68k_stall_cycles += GBUS_Z80_68K_STALL_CYC;
     uint32_t a68 = ((uint32_t)b->z80_bank << 15) + (uint32_t)(addr - 0x8000u);
     return gbus_read8(b, a68);
 }
@@ -516,7 +534,15 @@ void gbus_z80_write(GenesisBus *b, uint16_t addr, uint8_t val)
     }
     if (addr == 0x7F11u) { CHIP_PC_Z80(); audio_event_push(machine_z80_stamp(), AUDIO_PORT_PSG, val); return; }       /* PSG          */
     if (addr >= 0x8000u) {                                          /* banked window */
+        b->z80_68k_stall_cycles += GBUS_Z80_68K_STALL_CYC;
         uint32_t a68 = ((uint32_t)b->z80_bank << 15) + (uint32_t)(addr - 0x8000u);
         gbus_write8(b, a68, val);
     }
+}
+
+uint32_t gbus_consume_z80_68k_stall(GenesisBus *b)
+{
+    uint32_t c = b->z80_68k_stall_cycles;
+    b->z80_68k_stall_cycles = 0u;
+    return c;
 }

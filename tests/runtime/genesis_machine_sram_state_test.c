@@ -34,6 +34,9 @@ uint8_t gbus_z80_read(GenesisBus *b, uint16_t addr)
     return 0;
 }
 
+uint32_t gbus_consume_z80_68k_stall(GenesisBus *b) { (void)b; return 0u; }
+void glue_charge_z80_bus_stall(uint32_t c) { (void)c; }
+
 void gbus_z80_write(GenesisBus *b, uint16_t addr, uint8_t val)
 {
     (void)b;
@@ -41,9 +44,15 @@ void gbus_z80_write(GenesisBus *b, uint16_t addr, uint8_t val)
     (void)val;
 }
 
+static int g_record_first_chunk = 0;
+static uint32_t g_first_chunk_cycles = 0u;
+
 void glue_run_game_chunk(uint32_t cycles)
 {
-    (void)cycles;
+    if (g_record_first_chunk) {
+        g_first_chunk_cycles = cycles;
+        g_record_first_chunk = 0;
+    }
 }
 
 void glue_own_interrupt(int level, GVDP *vdp)
@@ -260,9 +269,25 @@ static void test_rollback_state_load(void)
     free(state);
 }
 
+static void test_machine_init_resets_line_rem(void)
+{
+    /* 1 frame NTSC = 262 linhas; (262 * 4) % 7 = 5 != 0.
+     * Sem reset em machine_init(), a 1a linha apos reinicio recebe (5+3420)/7 = 489. */
+    machine_init();
+    g_record_first_chunk = 1;
+    machine_run_frame_ex(NULL, NULL, NULL);
+    CHECK(g_first_chunk_cycles == 488u);
+
+    machine_init();
+    g_record_first_chunk = 1;
+    machine_run_frame_ex(NULL, NULL, NULL);
+    CHECK(g_first_chunk_cycles == 488u);
+}
+
 int main(void)
 {
     test_file_state_load();
     test_rollback_state_load();
+    test_machine_init_resets_line_rem();
     return 0;
 }

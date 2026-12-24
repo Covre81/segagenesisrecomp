@@ -58,6 +58,7 @@ typedef enum {
     GLUE_YIELD_IRQPOLL = 5,  /* glue_yield_for_interrupt_poll                */
     GLUE_YIELD_BREAK   = 6,  /* glue_yield_for_break (rdb Tier-2 park)       */
     GLUE_YIELD_HALT    = 7,  /* parked forever (interp halt / entry return)  */
+    GLUE_YIELD_POLLFF  = 8,  /* glue_yield_for_interrupt_poll fast-forward   */
 } GlueYieldSite;
 GlueYieldSite glue_yield_site(void);
 

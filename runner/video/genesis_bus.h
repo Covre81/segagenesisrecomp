@@ -31,6 +31,7 @@ typedef struct GenesisBus {
      * its RAM and the 68K-visible bus-control state). */
     uint8_t  z80_ram[0x2000];          /* $A00000-$A01FFF (8 KB)             */
     uint32_t z80_bank;                  /* base for the Z80 $8000 ROM window  */
+    uint32_t z80_68k_stall_cycles;      /* 68K bus-steal cycles from Z80 $8000+ */
     int      bank_shift;                /* serial bank-register write counter */
     uint8_t  z80_busreq;                /* 68K has requested the Z80 bus      */
     uint8_t  z80_reset_off;             /* 1 = Z80 out of reset (running)     */
@@ -146,6 +147,10 @@ void     gbus_write8 (GenesisBus *b, uint32_t addr, uint8_t  val);
  * FM, PSG. Used by the scheduler when stepping the Z80. */
 uint8_t  gbus_z80_read (GenesisBus *b, uint16_t addr);
 void     gbus_z80_write(GenesisBus *b, uint16_t addr, uint8_t val);
+
+/* BlastEm genesis.c:1800/1838 (z80_read_bank/z80_write_bank): 8 * MCLKS_PER_68K. */
+#define GBUS_Z80_68K_STALL_CYC 8u
+uint32_t gbus_consume_z80_68k_stall(GenesisBus *b);
 
 /* Battery SRAM persistence accessors (main.c .srm load/flush). size == 0 when
  * the cartridge declares no battery SRAM. */

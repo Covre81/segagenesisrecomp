@@ -41,6 +41,7 @@
 #include "genesis_vdp.h"
 #include "genesis_version.h"
 #include "rom_mirror.h"
+#include "cycle_refresh.h"
 
 /* ---------------------------------------------------------------------------
  * Harnes de assercao (nao-variadico de proposito: MSVC tradicional)
@@ -98,7 +99,17 @@ void machine_set_pad(int port, uint16_t buttons)
     (void)port; (void)buttons;
 }
 
+static uint32_t g_bus_enter_calls = 0u;
+static uint32_t g_bus_enter_wait_sum = 0u;
 void glue_charge_68k_stall(uint32_t cycles) { (void)cycles; }
+uint32_t glue_bus_enter(uint32_t a)
+{
+    uint32_t w = glue_z80_bus_wait_cycles(a);
+    ++g_bus_enter_calls;
+    g_bus_enter_wait_sum += w;
+    return w;
+}
+void glue_bus_exit(uint32_t a) { (void)a; }
 
 /* --- tracers de som (assinaturas dadas na evidencia) --- */
 void snd_trace_68k_write(uint16_t off, uint8_t oldv, uint8_t newv,
@@ -459,6 +470,41 @@ static void test_glue_init_wiring(const char *glue_path)
 
 /* --------------------------------------------------------------------------- */
 
+static void test_z80_bus_wait_width_via_bus(void)
+{
+    GVDP vdp;
+    GenesisBus b;
+    memset(&vdp, 0, sizeof vdp);
+    gbus_init(&b, &vdp);
+
+    /* 8-bit e 16-bit devem chamar glue_bus_enter 1x cada (+1 wait em $A00000). */
+    g_bus_enter_calls = 0u; g_bus_enter_wait_sum = 0u;
+    (void)gbus_read8(&b, 0xA00000u);
+    gbus_write8(&b, 0xA00000u, 0x12u);
+    (void)gbus_read16(&b, 0xA00000u);
+    gbus_write16(&b, 0xA00000u, 0x3456u);
+    CHECK(g_bus_enter_calls == 4u,
+          "Z80 read8/write8/read16/write16 devem chamar glue_bus_enter 1x cada (total 4)");
+    CHECK(g_bus_enter_wait_sum == 4u,
+          "Z80 8/16-bit em $A00000 deve somar 1 ciclo de wait por acesso (total 4)");
+
+    /* Controle fora da janela Z80 ($A10000): 1x cada, wait = 0. */
+    g_bus_enter_calls = 0u; g_bus_enter_wait_sum = 0u;
+    (void)gbus_read8(&b, 0xA10000u);
+    (void)gbus_read16(&b, 0xA10000u);
+    CHECK(g_bus_enter_calls == 2u,
+          "IO $A10000 read8/read16 devem chamar glue_bus_enter 1x cada");
+    CHECK(g_bus_enter_wait_sum == 0u,
+          "IO $A10000 nao deve cobrar wait-state de Z80");
+
+    /* Peek nao deve entrar no barramento nem cobrar wait-state. */
+    g_bus_enter_calls = 0u; g_bus_enter_wait_sum = 0u;
+    (void)gbus_peek8(&b, 0xA00000u);
+    (void)gbus_peek16(&b, 0xA00000u);
+    CHECK(g_bus_enter_calls == 0u && g_bus_enter_wait_sum == 0u,
+          "gbus_peek8/16 nao devem chamar glue_bus_enter nem cobrar wait");
+}
+
 int main(int argc, char **argv)
 {
     const char *glue_path;
@@ -467,6 +513,7 @@ int main(int argc, char **argv)
 
     test_version_via_bus();
     test_rom_mirror_via_bus();
+    test_z80_bus_wait_width_via_bus();
 
     if (argc < 2) {
         fprintf(stderr,

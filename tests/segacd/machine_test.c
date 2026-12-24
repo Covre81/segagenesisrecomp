@@ -365,3 +365,6 @@ int main(void)
     puts("native machine: frame/raster IRQ, controller bus, Z80 clock ceiling, reentry and strict missing-code stop pass");
     return 0;
 }
+
+void glue_bus_enter(void) {}
+void glue_bus_exit(void) {}

@@ -30,9 +30,22 @@ void gbus_init(GenesisBus *b,GVDP *v){memset(b,0,sizeof *b);b->vdp=v;}
 uint16_t gbus_read16(GenesisBus *b,uint32_t a){(void)b;(void)a;return 0;}
 uint8_t gbus_z80_read(GenesisBus *b,uint16_t a){(void)b;(void)a;return 0;}
 void gbus_z80_write(GenesisBus *b,uint16_t a,uint8_t v){(void)b;(void)a;(void)v;}
+
+void glue_charge_z80_bus_stall(uint32_t cycles) { (void)cycles; }
+uint32_t gbus_consume_z80_68k_stall(GenesisBus *b) { (void)b; return 0u; }
 void glue_run_game_chunk(uint32_t cycles)
 {
-    CHECK(cycles==488);GVDP *v=&active_machine->vdp;unsigned line=v->scanline;
+    GVDP *v=&active_machine->vdp;unsigned line=v->scanline;
+    /* Frozen machine still budgets a flat 488. The current machine uses the
+     * 3420/7 accumulator, reset in machine_init. BlastEm confirms about 3420
+     * master clocks per line, not this integer split. The sequence below is
+     * the call-site regression of that accumulator, starting from remainder 0. */
+    if(active_machine==&original_g_machine){
+        CHECK(cycles==488);
+    }else{
+        static const uint32_t kSeq[7]={488u,489u,488u,489u,488u,489u,489u};
+        CHECK(line<262u && cycles==kSeq[line%7u]);
+    }
     ++active_context->result->guest;
     unsigned entry=line%64;uint16_t color=(uint16_t)((line*39u)&0xeeeu);
     v->cram[entry]=color;v->colour_updated(v->colour_updated_user,entry,color);
