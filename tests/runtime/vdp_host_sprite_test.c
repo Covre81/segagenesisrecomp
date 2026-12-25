@@ -154,8 +154,8 @@ static void private_planes(void)
             unsigned expected=so&&hi?si:ao&&ah?ai:bh?bi:so?si:ao?ai:bi;
             if(sh&&expected<64){
                 unsigned shade=!(ah||bh||(so&&hi)),light=0;
-                if(x<8&&spr==4)shade=1;
-                if(x<8&&spr==3){if(shade)shade=0;else light=1;}
+                if(x<8&&spr==4&&!(ao&&ah)&&!bh)shade=1;
+                if(x<8&&spr==3){if(shade)shade=0;else if(!(ao&&ah)&&!bh)light=1;}
                 expected+=light?128:shade?64:0;
             }
             CHECK(pixels[x]==expected);
