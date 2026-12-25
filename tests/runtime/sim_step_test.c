@@ -25,7 +25,7 @@ void machine_run_frame_ex(GenesisScanlineSink sink,void *user,const GenesisScanl
 {(void)sink;(void)user;(void)producer;CHECK(phase==5);phase=6;state*=3;}
 void audio_mixer_drain(uint32_t cycles,int16_t *fm,size_t fc,size_t *fn,
                        int16_t *psg,size_t pc,size_t *pn)
-{(void)fm;(void)fc;(void)psg;(void)pc;CHECK(phase==6 && cycles==895780);*fn=*pn=0;phase=7;}
+{(void)fm;(void)fc;(void)psg;(void)pc;CHECK(phase==6 && cycles==896040);*fn=*pn=0;phase=7;}
 void glue_service_vblank(void){CHECK(phase==7);}
 void glue_end_of_wall_frame(void){CHECK(phase==7);phase=8;}
 static int stop(void *ctx){(void)ctx;return continue_tick;}

@@ -17,6 +17,13 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     project(GenesisRecompTests C)
     # Game projects normally supply this imported target. The documented
     # standalone test build must discover the same dependency itself.
+    if(WIN32 AND NOT SDL2_DIR)
+        set(_bundled_sdl2_cmake "${CMAKE_CURRENT_LIST_DIR}/../runner/external/SDL2/SDL2-2.28.5/cmake")
+        if(EXISTS "${_bundled_sdl2_cmake}/sdl2-config.cmake")
+            set(SDL2_DIR "${_bundled_sdl2_cmake}" CACHE PATH "Bundled Windows SDL2 CMake package")
+        endif()
+        unset(_bundled_sdl2_cmake)
+    endif()
     find_package(SDL2 REQUIRED CONFIG)
 endif()
 
@@ -450,10 +457,6 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/recomp-ui/src/recomp_launcher.h")
             "${CMAKE_SOURCE_DIR}/recomp-ui/src/platform"
             ${SDL2_PARENT_INCLUDE_DIRS})
         target_link_libraries(party_input_test PRIVATE SDL2::SDL2)
-        if(WIN32)
-            add_custom_command(TARGET party_input_test POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "$<TARGET_FILE:SDL2::SDL2>" "$<TARGET_FILE_DIR:party_input_test>" VERBATIM)
-        endif()
         add_test(NAME party_input COMMAND party_input_test "${CMAKE_CURRENT_BINARY_DIR}/party-input-test.ini")
     endif()
     add_executable(video_mod_test runtime/video_mod_test.c "${CMAKE_CURRENT_LIST_DIR}/../runner/app_config.c")
@@ -591,6 +594,48 @@ option(GENESIS_ENGINE_WORK_TESTS "Build SDL host-worker ownership fixtures" OFF)
 if(GENESIS_ENGINE_WORK_TESTS)
     include("${CMAKE_CURRENT_LIST_DIR}/runtime/engine_work.cmake")
     include("${CMAKE_CURRENT_LIST_DIR}/runtime/audio_work.cmake")
+endif()
+
+# Stage SDL2.dll once into the shared runtime directory for every SDL2-linked
+# test executable in this directory, independent of optional game-tree targets
+# (such as party_input_test under recomp-ui) and without parallel POST_BUILD
+# copy races on Windows.
+if(WIN32 AND TARGET SDL2::SDL2)
+    get_target_property(_sdl2_target_type SDL2::SDL2 TYPE)
+    if(_sdl2_target_type STREQUAL "SHARED_LIBRARY")
+        get_property(_test_dir_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+        set(_sdl2_test_executables)
+        foreach(_test_target IN LISTS _test_dir_targets)
+            get_target_property(_test_target_type ${_test_target} TYPE)
+            if(_test_target_type STREQUAL "EXECUTABLE")
+                get_target_property(_test_target_libs ${_test_target} LINK_LIBRARIES)
+                if(_test_target_libs AND "SDL2::SDL2" IN_LIST _test_target_libs)
+                    list(APPEND _sdl2_test_executables ${_test_target})
+                endif()
+            endif()
+        endforeach()
+        if(_sdl2_test_executables)
+            set(_sdl2_stage_base "${CMAKE_CURRENT_BINARY_DIR}")
+            if(CMAKE_RUNTIME_OUTPUT_DIRECTORY)
+                set(_sdl2_stage_base "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}")
+            endif()
+            set(_sdl2_stage_dir "$<IF:$<BOOL:${CMAKE_CONFIGURATION_TYPES}>,${_sdl2_stage_base}/$<CONFIG>,${_sdl2_stage_base}>")
+            add_custom_target(genesisrecomp_stage_test_sdl2
+                COMMAND "${CMAKE_COMMAND}" -E make_directory "${_sdl2_stage_dir}"
+                COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                    "$<TARGET_FILE:SDL2::SDL2>" "${_sdl2_stage_dir}"
+                VERBATIM)
+            foreach(_sdl2_exe IN LISTS _sdl2_test_executables)
+                add_dependencies(${_sdl2_exe} genesisrecomp_stage_test_sdl2)
+            endforeach()
+            if(Python3_Interpreter_FOUND AND TARGET evidence_ownership_0_test)
+                add_test(NAME sdl2_runtime_staging COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_LIST_DIR}/tools/test_sdl2_runtime_staging.py"
+                    --fixture "$<TARGET_FILE:evidence_ownership_0_test>"
+                    --sdl2-dll "$<TARGET_FILE:SDL2::SDL2>")
+            endif()
+        endif()
+    endif()
 endif()
 
 add_executable(cycle_carry_pollff_test runtime/cycle_carry_pollff_test.c)

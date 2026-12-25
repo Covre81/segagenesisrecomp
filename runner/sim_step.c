@@ -12,8 +12,12 @@
 
 /* One NTSC wall frame of master cycles: the audio chips advance this far every
  * tick whatever the 68K did (see main.c's comment history on why the drain is
- * the wall frame, not g_audio_cycle_counter). */
-#define GENESIS_SIM_WALL_FRAME_MASTER_CYCLES 895780u
+ * the wall frame, not g_audio_cycle_counter). Hardware: 262 lines x 3420
+ * master = 896040 (59.9227 Hz, ~3733.5 PSG samples per frame). The old 895780
+ * was the 59.94 Hz host-pacer rate (~3732 samples), so every frame of audio
+ * came out ~0.03% short of the console's. Keep in step with main.c's default
+ * target fps. */
+#define GENESIS_SIM_WALL_FRAME_MASTER_CYCLES 896040u
 
 /* glue.c frame bookkeeping (not in glue.h; main.c historically declared
  * them at the call site). */

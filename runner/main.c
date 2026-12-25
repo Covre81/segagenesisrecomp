@@ -3249,10 +3249,13 @@ int main(int argc, char *argv[])
         fprintf(stderr, "[display] interlace_display=%s\n",
                 s_interlace_display_mode == INTERLACE_DISPLAY_RAW ? "raw" : "tv");
     }
-    /* --target-fps wins over debug.ini, which wins over default 59.94. */
+    /* --target-fps wins over debug.ini, which wins over the default: the real
+     * NTSC frame rate, master 53693175 Hz / (262 x 3420) = 59.9227 fps. Must
+     * match GENESIS_SIM_WALL_FRAME_MASTER_CYCLES (sim_step.c) or the audio
+     * buffer drifts and the DRC has to absorb it. */
     double target_fps = (target_fps_cli > 0.0)     ? target_fps_cli :
                         (target_fps_from_ini > 0.0) ? target_fps_from_ini :
-                                                       (60000.0 / 1001.0);  /* NTSC */
+                                                       (53693175.0 / 896040.0);  /* NTSC */
     fprintf(stderr, "[pacer] target frame rate: %.4f fps\n", target_fps);
     int debug_port = debug_port_cli ? debug_port_cli :
                      (debug_port_from_ini ? debug_port_from_ini :
